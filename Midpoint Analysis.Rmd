@@ -1,0 +1,600 @@
+---
+title: "Trajectories"
+author: "Zachary"
+date: '2025-07-28'
+output: html_document
+---
+
+#1.0 Setup
+##1.1 Library
+```{r setup, include=FALSE}
+## ─────────────────────────────
+## 📦 Data Import & Manipulation
+## ─────────────────────────────
+library(haven)       # Read SPSS, SAS, Stata files
+library(readr)       # Read CSVs
+library(readxl)      # Read Excel files
+library(data.table)  # Fast data manipulation
+library(dplyr)       # Data manipulation
+library(tidyr)       # Data tidying
+library(stringr)     # String operations
+library(purrr)       # Functional programming
+library(zoo)         # Time series & rolling functions
+library(lubridate)   # Dates & times
+library(fuzzyjoin)   # Fuzzy matching joins
+
+## ─────────────────────────────
+## 📊 Modeling & Statistics
+## ─────────────────────────────
+library(lme4)        # Mixed-effects models
+library(lmerTest)    # p-values for lmer
+library(coxme)       # Cox mixed-effects models
+library(survival)    # Survival analysis
+library(MuMIn)       # Model selection & R²
+library(lsmeans)     # Least-squares means (now emmeans)
+library(mgcv)        # Generalized Additive Models
+library(gratia)      # GAM diagnostics & visualization
+library(gamm4)       # GAMM fitting
+library(patchwork)
+
+## ─────────────────────────────
+## 📑 Tables & Reporting
+## ─────────────────────────────
+library(broom)       # Tidy model output
+library(pander)      # Pretty markdown tables
+library(apaTables)   # APA-style tables
+library(flextable)   # Formatted tables
+library(officer)     # Export to Word/PowerPoint
+library(webshot2)    # Save HTML tables/images
+
+## ─────────────────────────────
+## 🎨 Plotting & Visualization
+## ─────────────────────────────
+library(ggplot2)     # General plotting
+
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+```
+
+##1.2 Data Load
+```{r}
+setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/data") 
+
+merged <- readr::read_csv("analytic-trajectory.csv", col_types = cols(.default = col_character()))
+```
+
+
+##2.3 Model Setup
+###2.3.1 Calculate Midpoint
+```{r message=FALSE, warning=FALSE}
+#Setup
+merged$sleeponset <- as.numeric(merged$sleeponset)
+merged$wakeup <- as.numeric(merged$wakeup)
+
+merged$midpoint <- (merged$wakeup + merged$sleeponset)/2
+merged$midpoint <- merged$midpoint - 24
+```
+
+###2.3.2 Setting up data as specific structure
+```{r}
+merged <- merged %>%
+  mutate(fhr = ifelse(group %in% c(1, 2, 3), 1, 0))
+
+merged$weekend <- ifelse(merged$weekday %in% c("Fri", "Friday", "Sat", "Saturday"), 1, 0)
+#Labeling
+merged$fhr <- factor(merged$fhr,
+                       levels = c(0, 1),
+                       labels = c("Control", "FHR"))
+merged$group <- factor(merged$group,
+                       levels = c(0, 1, 2, 3),
+                       labels = c("Control", "MDD Risk", "BD Risk", "Psy Risk"))
+merged$sex <- factor(merged$sex,
+                       levels = c(0, 1),
+                       labels = c("Male", "Female"))
+merged$weekend <- factor(merged$weekend,
+                         levels = c(0, 1),
+                         labels = c("Weekday", "Weekend"))
+merged$age <- as.numeric(merged$age)
+merged$subject_id <- as.factor(merged$subject_id)
+merged$fid <- as.factor(merged$fid)
+merged$SleepDurationInSpt <- as.numeric(merged$SleepDurationInSpt)
+merged$fhr2 <- ordered(merged$fhr, levels = c("Control", "FHR")) # ???????
+```
+
+###2.3.3 Filtering 
+```{r}
+#Remove Psy Risk
+merged <- merged %>% filter(age < 25 & age >= 8)
+merged <- merged %>% filter(group != 'Psy Risk')
+
+merged <- merged %>%
+  group_by(filename) %>%   # or filename
+  filter(
+    sum(weekend == "Weekend", na.rm = TRUE) >= 1,
+    sum(weekend == "Weekday", na.rm = TRUE) >= 3
+  ) %>%
+  ungroup()
+```
+
+
+#3.0 Main Analysis
+##3.1 Nonlinear (Main)
+```{r}
+nonlinear_order <- gamm(
+  midpoint ~ fhr2 + sex + weekend + s(age, k = 5) +
+    s(age, by = fhr2, k = 5),        # additional smooth for FHR
+  random = list(fid = ~1, subject_id = ~1),
+  data = merged,
+  method = "REML"
+)
+
+summary(nonlinear_order$gam)
+draw(nonlinear_order)
+
+p_mid <-  7.53e-05
+f <- 8.645
+```
+
+###3.1.1 Comparison
+```{r}
+linear <- lmer(midpoint ~ fhr2*age + sex + weekend + (1|fid/subject_id), data = merged)
+
+BIC(linear, nonlinear_order$lme)
+```
+####3.1.2 Visualization
+#####3.1.2.1 Graph A
+```{r}
+#Model for Graph
+nonlinear <- gamm(
+  midpoint ~ fhr + sex + weekend + 
+    s(age, by = fhr, k = 5),        # additional smooth for FHR
+  random = list(fid = ~1, subject_id = ~1),
+  data = merged,
+  method = "REML"
+)
+
+
+age_seq <- seq(min(merged$age), max(merged$age), length.out = 200)
+
+# Create a new data frame with average covariate values
+newdat <- expand.grid(
+  age = age_seq,
+  fhr = factor(levels(merged$fhr), levels = levels(merged$fhr)),
+  sex = factor(levels(merged$sex)[1], levels = levels(merged$sex)),         # hold sex constant
+  weekend = factor(levels(merged$weekend)[1], levels = levels(merged$weekend))  # hold weekend constant
+)
+
+newdat$subject_id <- factor(merged$subject_id[1], levels = levels(merged$subject_id))
+
+pred <- predict(nonlinear$gam, newdata = newdat, se.fit = TRUE, exclude = "s(subject_id)")
+
+newdat$fit <- pred$fit
+newdat$se <- pred$se.fit
+z <- qnorm(0.975)  # 1.96
+newdat <- newdat %>%
+  mutate(
+    lower = fit - z * se,
+    upper = fit + z * se
+  )
+
+sum <- merged %>%
+  group_by(filename) %>%
+    summarise(
+      MIDm = mean(midpoint, na.rm = TRUE),
+      age = mean(age, na.rm = TRUE),
+      fhr = first(fhr)
+    )
+
+library(ggplot2)
+library(grid)
+
+draw_key_ribbon_line_point_up <- function(data, params, size) {
+  grobTree(
+    rectGrob(
+      gp = gpar(
+        col  = NA,
+        fill = alpha(data$fill %||% NA, data$alpha %||% 1)
+      )
+    ),
+    segmentsGrob(
+      x0 = unit(0.1, "npc"), x1 = unit(0.9, "npc"),
+      y0 = unit(0.45, "npc"), y1 = unit(0.45, "npc"),
+      gp = gpar(
+        col      = data$colour %||% "grey10",
+        lty      = data$linetype %||% 1,
+        lwd      = (data$linewidth %||% 0.8) * .pt,
+        lineend  = "butt"
+      )
+    ),
+    pointsGrob(
+      x = unit(0.5, "npc"),
+      y = unit(0.75, "npc"),  
+      pch = data$shape %||% 16,
+      gp = gpar(
+        col  = data$colour %||% "grey30",
+        cex  = (data$size %||% 3) / 3
+      )
+    )
+  )
+}
+
+MIDoutput <- ggplot() +
+  geom_ribbon(
+    data = newdat,
+    aes(x = age, ymin = lower, ymax = upper, fill = fhr),
+    alpha = 0.25, color = NA, show.legend = FALSE
+  ) +
+  scale_y_continuous(
+  limits = c(0, 8),
+  breaks = seq(0, 8, by = 2),
+  labels = c("12:00 AM", "2:00 AM", "4:00 AM", "6:00 AM", "8:00 AM")
+   ) +
+  scale_x_continuous(limits = c(8,25), breaks = seq(10,25, by = 5)) +
+  geom_line(
+    data = newdat,
+    aes(x = age, y = fit, linetype = fhr),
+    color = "grey10", linewidth = 1.2, show.legend = FALSE
+  ) +
+  geom_point(
+    data = sum,
+    aes(x = age, y = MIDm, shape = fhr),
+    color = "grey30", alpha = 0.35, size = 1.6, show.legend = FALSE
+  ) +
+geom_point(
+  data = data.frame(fhr = factor(c("Control","FHR"), levels = c("CO","FHR"))),
+  aes(x = 0, y = 0, linetype = fhr),    
+  key_glyph = draw_key_ribbon_line_point_up,
+  show.legend = TRUE
+) +
+
+scale_linetype_manual(
+  name   = "Group",
+  values = c("CO" = "solid", "FHR" = "dashed")
+) +
+scale_fill_manual(
+  name   = "Group",
+  values = c("CO" = "grey75", "FHR" = "grey40")
+) +
+scale_shape_manual(
+  name   = "Group",
+  values = c("CO" = 16, "FHR" = 17)
+) +
+
+guides(
+  fill  = "none",
+  shape = "none",
+  linetype = guide_legend(
+    order = 1,
+    override.aes = list(
+      linetype  = c(1, 2),                 
+      fill      = c("grey75", "grey40"),
+      alpha     = 0.25,
+      shape     = c(16, 17),
+      colour    = "grey10",
+      linewidth = 0.6
+    )
+  )
+) +   labs(title = "Sleep Midpoint across age by familial risk status",
+       x = "Age",
+       y = "Sleep Midpoint") + 
+
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    legend.key.width  = unit(1.3, "lines"),
+    legend.key.height = unit(1.2, "lines"),
+    legend.text = element_text(size = 9)
+  )
+
+MIDoutput
+```
+
+#####3.1.2.2 Graph B
+```{r}
+#Differences
+bands <- (confint(nonlinear_order$gam, n = 20000, "s(age):fhr2FHR", level = 0.95, type = "simultaneous"))
+(confint(nonlinear_order$gam, n = 500, "s(age):fhr2FHR", level = 0.95, type = "simultaneous"))
+
+MIDdiff <- ggplot(bands, aes(x = age, y = .estimate)) +
+  
+  geom_hline(yintercept = 0, linewidth = 0.8) + 
+  
+  scale_x_continuous(
+  limits = c(8, 25),
+  breaks = seq(10, 25, by = 5)
+) +
+  
+    geom_ribbon(
+    data = subset(bands, age >= 8 & age <= 9.73),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Includes 0"),
+    fill  = "grey75",
+    alpha = 0.25
+  ) +
+  
+    # ---- Significant: 10 → 14.04 ----
+  geom_ribbon(
+    data = subset(bands, age > 9.73 & age <= 13.16),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Excludes 0"),
+    alpha = 0.5
+  ) +
+  
+    # ---- Insignificant: 14.04 → 17.5 ----
+  geom_ribbon(
+    data = subset(bands, age > 13.16 & age <= 16.99),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Includes 0"),
+    alpha = 0.25
+  ) +
+
+  # ---- Significant: 10 → 14.04 ----
+  geom_ribbon(
+    data = subset(bands, age > 16.99 & age <= 25),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Excludes 0"),
+    alpha = 0.5
+  ) +
+
+  geom_line(linewidth = 1.3) +
+    scale_fill_manual(
+    name   = NULL,
+    values = c(
+      "Confidence Band Includes 0" = "grey75",
+      "Confidence Band Excludes 0" = "grey40"
+    )
+  ) +
+
+  labs(
+    title = "Age-varying difference in midpoint",
+    x = "Age (years)",
+    y = "Difference in predicted midpoint"
+  ) +
+
+  theme_minimal() +
+  theme(
+    legend.position = "top"
+  )
+
+MIDdiff
+```
+
+#####3.1.2.3 Combined Graph
+```{r}
+  library(patchwork)
+
+MIDoutput <- MIDoutput +
+  labs(tag = "(A)") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold"),
+    plot.tag.position = c(0, 1),   # top-left
+    plot.title = element_text(size = 10, face = "bold", hjust = 0.5, vjust = 1),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+MIDdiff <- MIDdiff +
+  labs(tag = "(B)") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold"),
+    plot.tag.position = c(0, 1),   # top-left
+    plot.title = element_text(size = 10, face = "bold", hjust = 0.5, vjust = 1),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+MIDcombo <- MIDoutput + MIDdiff +
+  plot_layout(ncol = 2, widths = c(1, 1)) +
+  plot_annotation(
+    title = "",
+    theme = theme(
+      plot.title = element_text(size = 18, face = "bold", hjust = 0.5),
+      plot.margin = margin(15, 15, 15, 15)
+    )
+  )
+MIDcombo
+  setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/outputs") 
+ggsave(
+  "MID_Patchwork.png",
+  plot = MIDcombo,
+  width = 8.5, height = 6.5, units = "in", dpi = 600,
+  bg = "white"
+)
+
+
+```
+
+
+####3.1.3 Table
+```{R}
+#========================
+# Helper functions
+#========================
+sig_stars <- function(p) {
+  dplyr::case_when(
+    is.na(p)  ~ "",
+    p < 0.001 ~ "***",
+    p < 0.01  ~ "**",
+    p < 0.05  ~ "*",
+    p < 0.10  ~ ".",
+    TRUE      ~ ""
+  )
+}
+fmt_num <- function(x, digits = 2) sprintf(paste0("%.", digits, "f"), x)
+
+#========================
+# FIXED EFFECTS (RAW -> formatted)
+#========================
+raw_fixed <- broom.mixed::tidy(
+  nonlinear_order$lme,
+  effects = "fixed",
+  conf.int = TRUE
+)
+
+keep_terms <- c("X(Intercept)", "Xfhr2.L", "XsexFemale", "XweekendWeekend")
+
+mod1 <- raw_fixed %>%
+  filter(term %in% keep_terms) %>%
+  mutate(
+    term = recode(
+      term,
+      "X(Intercept)"    = "Intercept",
+      "Xfhr2.L"         = "FHR (Group)",
+      "XsexFemale"      = "Sex (Female)",
+      "XweekendWeekend" = "Weekend",
+      .default = term
+    ),
+    stars = sig_stars(p.value),
+    `Effect (95% CI)` = paste0(
+      fmt_num(estimate, 2),
+      " (", fmt_num(conf.low, 2), ", ", fmt_num(conf.high, 2), ")",
+      stars
+    )
+  ) %>%
+  select(term, `Effect (95% CI)`)
+
+
+#========================
+# SMOOTH TERMS (edf + F + stars)
+#========================
+smooth_table <- as.data.frame(summary(nonlinear_order$gam)$s.table)
+library(tibble)
+tbl_smooth <- smooth_table %>%
+  rownames_to_column("term") %>%
+  mutate(
+    term = recode(
+      term,
+      "s(age)"         = "Smooth(Age)",
+      "s(age):fhr2FHR" = "Smooth(Age) × FHR"
+    ),
+    stars = sig_stars(`p-value`),
+    `Effect (95% CI)` = paste0(
+      fmt_num(F, 2), " (edf=", fmt_num(edf, 2), ")",
+      stars
+    )
+  ) %>%
+  select(term, `Effect (95% CI)`)
+
+#========================
+# Divider row + Combine
+#========================
+divider <- tibble(
+  term = "Smooth Terms",
+  `Effect (95% CI)` = ""
+)
+
+combined_df <- bind_rows(
+  mod1,
+  divider,
+  tbl_smooth
+)
+
+combined_table <- flextable(combined_df) %>%
+  set_caption("Model: Midpoint Time — General Additive Model") %>%
+  bold(i = nrow(mod1) + 1, j = 1) %>%  # bold "Smooth Terms"
+  autofit()
+
+combined_table
+  setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/outputs") 
+save_as_docx(
+  "Model: Midpoint — GAM" = combined_table,
+  path = "MID_GAM_Table.docx"
+)
+```
+
+
+##3.2 Linear
+```{r}
+mod1 <- lmer(midpoint ~ fhr*age + sex + weekend + (1|fid/subject_id), data = merged_mod1)
+summary(mod1)
+
+
+mod2 <- lmer(midpoint ~ group*age + sex + weekend + (1|fid/subject_id), data = merged)
+anova(mod1, mod1_pub)
+summary(mod2)
+```
+
+
+###3.2.1 Table
+```{r}
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+
+mod1 <- lmer(midpoint ~ fhr2*age + sex + weekend + (1|fid/subject_id), data = merged)
+
+apa_format <- function(model){
+  broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE) %>%
+    mutate(
+      Predictor = recode(term,
+        "(Intercept)"     = "Intercept",
+        "fhr2.L"          = "FHR",
+        "age"             = "Age",
+        "fhr2.L:age"      = "FHR × Age",
+        "groupMDD Risk"            = "MDD",
+        "groupBD Risk"             = "BD",
+        "groupMDD Risk:age"        = "Age × MDD",
+        "groupBD Risk:age"         = "Age × BD",
+        "sexFemale"       = "Sex (Female)",
+        "weekendWeekend"  = "Weekend"
+      ),
+      stars = dplyr::case_when(
+        p.value < .001 ~ "***",
+        p.value < .01  ~ "**",
+        p.value < .05  ~ "*",
+        TRUE           ~ ""
+      ),
+      `β [95% CI]` = sprintf("%.2f%s [%.2f, %.2f]", estimate, stars, conf.low, conf.high)
+    ) %>%
+    select(Predictor, `β [95% CI]`)
+}
+
+m1 <- apa_format(mod1)
+
+order_terms <- c(
+  "Intercept",
+  "FHR",
+  "Age",
+  "FHR × Age",
+  "MDD",
+  "BD",
+  "Age × MDD",
+  "Age × BD",
+  "Sex (Female)",
+  "Weekend"
+)
+
+m1 <- m1 %>%
+  mutate(Predictor = factor(Predictor, levels = order_terms)) %>%
+  arrange(Predictor)
+
+ft <- flextable(m1) %>%
+  set_header_labels(
+    Predictor = "Predictor",
+    `β [95% CI]` = "β [95% CI]"
+  ) %>%
+  add_header_row(
+    values = c("", "Model 1"),
+    colwidths = c(1, 1)
+  ) %>%
+  merge_h(part = "header") %>%
+  autofit() %>%
+  align(j = 2, align = "center") %>%
+  align(j = 1, align = "left") %>%
+  bold(part = "header") %>%
+  add_footer_lines(values = c(
+    "Note. Values are β with 95% confidence intervals in brackets.",
+    "* p < .05. ** p < .01. *** p < .001."
+  ))
+
+ft
+    setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/outputs") 
+  save_as_docx(
+    "Linear Mixed Model Predicting MID (Model 2)" = ft,
+    path = "MID_Model1_APA_LMER_Table.docx"
+  )
+```

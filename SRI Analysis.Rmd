@@ -1,0 +1,653 @@
+---
+title: "Trajectories"
+author: "Zachary"
+date: '2025-07-28'
+output: html_document
+---
+
+#1.0 Setup
+##1.1 Library
+```{r setup, include=FALSE}
+## ─────────────────────────────
+## 📦 Data Import & Manipulation
+## ─────────────────────────────
+library(haven)       # Read SPSS, SAS, Stata files
+library(readr)       # Read CSVs
+library(readxl)      # Read Excel files
+library(data.table)  # Fast data manipulation
+library(dplyr)       # Data manipulation
+library(tidyr)       # Data tidying
+library(stringr)     # String operations
+library(purrr)       # Functional programming
+library(zoo)         # Time series & rolling functions
+library(lubridate)   # Dates & times
+library(fuzzyjoin)   # Fuzzy matching joins
+
+## ─────────────────────────────
+## 📊 Modeling & Statistics
+## ─────────────────────────────
+library(lme4)        # Mixed-effects models
+library(lmerTest)    # p-values for lmer
+library(coxme)       # Cox mixed-effects models
+library(survival)    # Survival analysis
+library(MuMIn)       # Model selection & R²
+library(lsmeans)     # Least-squares means (now emmeans)
+library(mgcv)        # Generalized Additive Models
+library(gratia)      # GAM diagnostics & visualization
+library(gamm4)       # GAMM fitting
+library(patchwork)
+
+## ─────────────────────────────
+## 📑 Tables & Reporting
+## ─────────────────────────────
+library(broom)       # Tidy model output
+library(pander)      # Pretty markdown tables
+library(apaTables)   # APA-style tables
+library(flextable)   # Formatted tables
+library(officer)     # Export to Word/PowerPoint
+library(webshot2)    # Save HTML tables/images
+
+## ─────────────────────────────
+## 🎨 Plotting & Visualization
+## ─────────────────────────────
+library(ggplot2)     # General plotting
+
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+```
+
+##1.2 Data Load
+```{r}
+setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/data") 
+
+
+merged <- readr::read_csv("analytic-trajectory.csv", col_types = cols(.default = col_character()))
+```
+
+##2.3 Model Setup
+###2.3.1 Sleep Regularity Calculation
+Seems to be calcultaing well, we need to ensure we are only inputting people who have good data though... and maybe double check its working!
+```{r}
+#Setup
+merged$sleeponset <- as.numeric(merged$sleeponset)
+merged$wakeup <- as.numeric(merged$wakeup)
+base_date <- as.Date("2000-01-01")
+merged$sleeponset_time <- as.POSIXct(base_date) + merged$sleeponset * 3600
+merged$wakeup_time     <- as.POSIXct(base_date) + merged$wakeup * 3600
+
+merged <- merged %>%
+  mutate(
+    sleeponset_minutes = {
+      t <- hms(format(sleeponset_time, "%H:%M:%S"))
+      hour(t) * 60 + minute(t) + second(t)/60 + 720
+    },
+    wakeup_minutes = {
+      t <- hms(format(wakeup_time, "%H:%M:%S"))
+      hour(t) * 60 + minute(t) + second(t)/60 + 720
+    }
+  )
+
+make_binary <- function(onset, wake) {
+  epoch <- 720:(720+1439)
+
+  if (is.na(onset) || is.na(wake)) return(rep(NA, 1440))
+
+  if (onset <= wake) {
+    as.integer(epoch >= onset & epoch <= wake)
+  } else {
+    as.integer(epoch >= onset | epoch <= wake)
+  }
+}
+
+merged <- merged %>%
+  mutate(night = as.numeric(night))
+
+merged <- merged %>%
+  arrange(subject_id, filename, night) %>%
+  group_by(subject_id, filename) %>%
+  mutate(
+    epoch_binary = map2(sleeponset_minutes, wakeup_minutes, make_binary),
+    next_binary  = lead(epoch_binary),
+    next_night   = lead(night),
+    
+    SRI2 = map2_dbl(epoch_binary, next_binary, ~{
+      if(all(is.na(.x)) || all(is.na(.y))) return(NA_real_)
+      mean(.x == .y, na.rm = TRUE) * 100
+    }),
+    
+    SRI2 = ifelse(next_night - night == 1, SRI2, NA_real_)
+  ) %>%
+  ungroup()
+
+merged$SRI2_scaled <- (merged$SRI2 * 2) - 100
+```
+###2.3.1 Setting up data as specific structure
+```{r}
+merged <- merged %>%
+  mutate(fhr = ifelse(group %in% c(1, 2, 3), 1, 0))
+
+merged$weekend <- ifelse(merged$weekday %in% c("Fri", "Friday", "Sat", "Saturday"), 1, 0)
+#Labeling
+merged$fhr <- factor(merged$fhr,
+                       levels = c(0, 1),
+                       labels = c("Control", "FHR"))
+merged$group <- factor(merged$group,
+                       levels = c(0, 1, 2, 3),
+                       labels = c("Control", "MDD Risk", "BD Risk", "Psy Risk"))
+merged$sex <- factor(merged$sex,
+                       levels = c(0, 1),
+                       labels = c("Male", "Female"))
+merged$weekend <- factor(merged$weekend,
+                         levels = c(0, 1),
+                         labels = c("Weekday", "Weekend"))
+merged$age <- as.numeric(merged$age)
+merged$subject_id <- as.factor(merged$subject_id)
+merged$fid <- as.factor(merged$fid)
+merged$SleepDurationInSpt <- as.numeric(merged$SleepDurationInSpt)
+merged$fhr2 <- ordered(merged$fhr, levels = c("Control", "FHR")) 
+```
+
+###2.3.2 Filtering 
+```{r}
+#Remove Psy Risk
+merged <- merged %>% filter(age < 25 & age >= 8)
+merged <- merged %>% filter(group != 'Psy Risk')
+
+merged <- merged %>%
+  group_by(filename) %>%   # or filename
+  filter(
+    sum(weekend == "Weekend", na.rm = TRUE) >= 1,
+    sum(weekend == "Weekday", na.rm = TRUE) >= 3
+  ) %>%
+  ungroup()
+```
+
+
+#3.0 Analysis
+##3.1 Nonlinear (Main Analysis)
+```{r}
+nonlinear_order <- gamm(
+  SRI2_scaled ~ fhr2 + sex + weekend + s(age, k = 5) +
+    s(age, by = fhr2, k = 5),     
+  random = list(fid = ~1, subject_id = ~1),
+  data = merged,
+  method = "REML"
+)
+summary(nonlinear_order$gam)
+p_sri <- 0.00437
+f <- 3.958
+
+
+p.adjust(c(0.00485, 7.53e-05, 0.00437), method = "fdr")
+```
+
+###3.1.1 Model Comparison
+```{r}
+linear <- lmer(SRI2_scaled ~ fhr2*age + sex + weekend + (1|fid/subject_id), data = merged)
+
+BIC(linear, nonlinear_order$lme)
+```
+
+
+###3.1.2 Visualization
+####3.1.2.1 Graph A
+```{r}
+#Model for Graph
+nonlinear <- gamm(
+  SRI2_scaled ~ fhr + sex + weekend + 
+    s(age, by = fhr, k = 5),        # additional smooth for FHR
+  random = list(fid = ~1, subject_id = ~1),
+  data = merged,
+  method = "REML"
+)
+
+#Take The Smooths of Both of our Groups
+diff <- difference_smooths(nonlinear$gam,
+                           select = "s(age)",
+                           by = "fhr",
+                           comp = list(fhr = c("FHR", "Control")))
+
+age_seq <- seq(min(merged$age, na.rm = TRUE),
+               max(merged$age, na.rm = TRUE),
+               length.out = 200)
+
+# Create a new data frame with average covariate values
+newdat <- expand.grid(
+  age = age_seq,
+  fhr = factor(levels(merged$fhr), levels = levels(merged$fhr)),
+  sex = factor(levels(merged$sex)[1], levels = levels(merged$sex)),         # hold sex constant
+  weekend = factor(levels(merged$weekend)[1], levels = levels(merged$weekend))  # hold weekend constant
+)
+
+newdat$subject_id <- factor(merged$subject_id[1], levels = levels(merged$subject_id))
+
+#
+pred <- predict(nonlinear$gam, newdata = newdat, se.fit = TRUE, exclude = "s(subject_id)")
+
+newdat$fit <- pred$fit
+newdat$se <- pred$se.fit
+z <- qnorm(0.975)  # 1.96
+newdat <- newdat %>%
+  mutate(
+    lower = fit - z * se,
+    upper = fit + z * se
+  )
+
+sum <- merged %>%
+  group_by(filename) %>%
+    summarise(
+      SRIm = mean(SRI2_scaled, na.rm = TRUE),
+      age = mean(age, na.rm = TRUE),
+      fhr = first(fhr)
+    )
+
+
+library(ggplot2)
+library(grid)
+
+draw_key_ribbon_line_point_up <- function(data, params, size) {
+  grobTree(
+    rectGrob(
+      gp = gpar(
+        col  = NA,
+        fill = alpha(data$fill %||% NA, data$alpha %||% 1)
+      )
+    ),
+    segmentsGrob(
+      x0 = unit(0.1, "npc"), x1 = unit(0.9, "npc"),
+      y0 = unit(0.45, "npc"), y1 = unit(0.45, "npc"),
+      gp = gpar(
+        col      = data$colour %||% "grey10",
+        lty      = data$linetype %||% 1,
+        lwd      = (data$linewidth %||% 0.8) * .pt,
+        lineend  = "butt"
+      )
+    ),
+    pointsGrob(
+      x = unit(0.5, "npc"),
+      y = unit(0.75, "npc"),  
+      pch = data$shape %||% 16,
+      gp = gpar(
+        col  = data$colour %||% "grey30",
+        cex  = (data$size %||% 3) / 3
+      )
+    )
+  )
+}
+
+SRIoutput <- ggplot() +
+  geom_ribbon(
+    data = newdat,
+    aes(x = age, ymin = lower, ymax = upper, fill = fhr),
+    alpha = 0.25, color = NA, show.legend = FALSE
+  ) +
+  scale_y_continuous(limits = c(60, 100), breaks = seq(60, 100, by = 10)) +
+  scale_x_continuous(limits = c(8,25), breaks = seq(10,25, by = 5)) +
+  geom_line(
+    data = newdat,
+    aes(x = age, y = fit, linetype = fhr),
+    color = "grey10", linewidth = 1.2, show.legend = FALSE
+  ) +
+  geom_point(
+    data = sum,
+    aes(x = age, y = SRIm, shape = fhr),
+    color = "grey30", alpha = 0.35, size = 1.6, show.legend = FALSE
+  ) +
+geom_point(
+  data = data.frame(fhr = factor(c("Control","FHR"), levels = c("Control","FHR"))),
+  aes(x = 0, y = 0, linetype = fhr),    
+  key_glyph = draw_key_ribbon_line_point_up,
+  show.legend = TRUE
+) +
+
+scale_linetype_manual(
+  name   = "Group",
+  values = c("Control" = "solid", "FHR" = "dashed")
+) +
+scale_fill_manual(
+  name   = "Group",
+  values = c("Control" = "grey75", "FHR" = "grey40")
+) +
+scale_shape_manual(
+  name   = "Group",
+  values = c("Control" = 16, "FHR" = 17)
+) +
+
+guides(
+  fill  = "none",
+  shape = "none",
+  linetype = guide_legend(
+    order = 1,
+    override.aes = list(
+      linetype  = c(1, 2),                
+      fill      = c("grey75", "grey40"),
+      alpha     = 0.25,
+      shape     = c(16, 17),
+      colour    = "grey10",
+      linewidth = 0.6
+    )
+  )
+) +   labs(title = "Sleep Regularity across age by familial risk status",
+       x = "Age",
+       y = "Sleep Regularity") + 
+
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    legend.key.width  = unit(1.3, "lines"),
+    legend.key.height = unit(1.2, "lines"),
+    legend.text = element_text(size = 9)
+  )
+
+SRIoutput
+```
+
+####3.1.2.2 Graph B
+```{R}
+#Differences
+bands <- (confint(nonlinear_order$gam, n = 20000, "s(age):fhr2FHR", level = 0.95, type = "simultaneous"))
+(confint(nonlinear_order$gam, n = 500, "s(age):fhr2FHR", level = 0.95, type = "simultaneous"))
+
+
+SRIdiff <- ggplot(bands, aes(x = age, y = .estimate)) +
+  
+  geom_hline(yintercept = 0, linewidth = 0.8) + 
+  
+  scale_x_continuous(
+  limits = c(8, 25),
+  breaks = seq(8, 25, by = 5)
+) +
+
+  
+#B380B3   #8E4A8E
+  # ---- Significant: 18.32 → 25 ----
+  geom_ribbon(
+    data = subset(bands, age >= 8 & age < 17.33),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Includes 0"),
+    alpha = 0.25
+  ) +
+  
+    # ---- Significant: 18.32 → 25 ----
+  geom_ribbon(
+    data = subset(bands, age >= 17.33 & age <= 22.27),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Excludes 0"),
+    alpha = 0.5
+  ) +
+  
+  geom_ribbon(
+    data = subset(bands, age > 22.27 & age <= 25),
+    aes(ymin = .lower_ci, ymax = .upper_ci, fill = "Confidence Band Includes 0"),
+    alpha = 0.25
+  ) +
+  geom_line(linewidth = 1.3) +
+  scale_fill_manual(
+    name   = NULL,
+    values = c(
+      "Confidence Band Includes 0" = "grey75",
+      "Confidence Band Excludes 0" = "grey40"
+    )
+  ) +
+
+  labs(
+    title = "Age-varying difference in sleep regularity",
+    x = "Age (years)",
+    y = "Difference in predicted sleep regularity"
+  ) +  
+
+  theme_minimal() +
+  theme(
+    legend.position = "top"
+  )
+
+
+
+
+
+SRIdiff
+
+```
+
+
+####3.1.2.3 Combo Graph
+```{r}
+SRIoutput <- SRIoutput +
+  labs(tag = "(A)") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold"),
+    plot.tag.position = c(0, 1),   # top-left
+    plot.title = element_text(size = 10, face = "bold", hjust = 0.5, vjust = 1),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+SRIdiff <- SRIdiff +
+  labs(tag = "(B)") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold"),
+    plot.tag.position = c(0, 1),   # top-left
+    plot.title = element_text(size = 10, face = "bold", hjust = 0.5, vjust = 1),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+
+library(patchwork)
+SRIcombo <- SRIoutput + SRIdiff +
+  plot_layout(ncol = 2, widths = c(1, 1)) +
+  plot_annotation(
+    title = "",
+    theme = theme(
+      plot.title = element_text(size = 18, face = "bold", hjust = 0.5),
+      plot.margin = margin(15, 15, 15, 15)
+    )
+  )
+SRIcombo
+  setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/outputs") 
+ggsave(
+  "SRI_Patchwork.png",
+  plot = SRIcombo,
+  width = 8.5, height = 6.5, units = "in", dpi = 600,
+  bg = "white"
+)
+```
+
+
+###3.1.3 Table
+```{R}
+#========================
+# Helper functions
+#========================
+sig_stars <- function(p) {
+  dplyr::case_when(
+    is.na(p)  ~ "",
+    p < 0.001 ~ "***",
+    p < 0.01  ~ "**",
+    p < 0.05  ~ "*",
+    p < 0.10  ~ ".",
+    TRUE      ~ ""
+  )
+}
+fmt_num <- function(x, digits = 2) sprintf(paste0("%.", digits, "f"), x)
+
+#========================
+# FIXED EFFECTS (RAW -> formatted)
+#========================
+raw_fixed <- broom.mixed::tidy(
+  nonlinear_order$lme,
+  effects = "fixed",
+  conf.int = TRUE
+)
+
+keep_terms <- c("X(Intercept)", "Xfhr2.L", "XsexFemale", "XweekendWeekend")
+
+mod1 <- raw_fixed %>%
+  filter(term %in% keep_terms) %>%
+  mutate(
+    term = recode(
+      term,
+      "X(Intercept)"    = "Intercept",
+      "Xfhr2.L"         = "FHR (Group)",
+      "XsexFemale"      = "Sex (Female)",
+      "XweekendWeekend" = "Weekend",
+      .default = term
+    ),
+    stars = sig_stars(p.value),
+    `Effect (95% CI)` = paste0(
+      fmt_num(estimate, 2),
+      " (", fmt_num(conf.low, 2), ", ", fmt_num(conf.high, 2), ")",
+      stars
+    )
+  ) %>%
+  select(term, `Effect (95% CI)`)
+
+
+#========================
+# SMOOTH TERMS (edf + F + stars)
+#========================
+smooth_table <- as.data.frame(summary(nonlinear_order$gam)$s.table)
+
+tbl_smooth <- smooth_table %>%
+  rownames_to_column("term") %>%
+  mutate(
+    term = recode(
+      term,
+      "s(age)"         = "Smooth(Age)",
+      "s(age):fhr2FHR" = "Smooth(Age) × FHR"
+    ),
+    stars = sig_stars(`p-value`),
+    `Effect (95% CI)` = paste0(
+      fmt_num(F, 2), " (edf=", fmt_num(edf, 2), ")",
+      stars
+    )
+  ) %>%
+  select(term, `Effect (95% CI)`)
+
+#========================
+# Divider row + Combine
+#========================
+divider <- tibble(
+  term = "Smooth Terms",
+  `Effect (95% CI)` = ""
+)
+
+combined_df <- bind_rows(
+  mod1,
+  divider,
+  tbl_smooth
+)
+
+combined_table <- flextable(combined_df) %>%
+  set_caption("Model: Sleep Regularity — General Additive Model") %>%
+  bold(i = nrow(mod1) + 1, j = 1) %>%  # bold "Smooth Terms"
+  autofit()
+
+combined_table
+  setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/outputs") 
+save_as_docx(
+  "Model: Sleep Regularity — GAM" = combined_table,
+  path = "SRI_GAM_Table.docx"
+)
+```
+
+##3.2 Linear
+```{r}
+merged <- merged %>%
+  mutate(
+    SRI2_scaled2 = log(100 - SRI2_scaled)
+  ) %>%
+  filter(is.finite(SRI2_scaled2))
+
+mod1 <- lmer(SRI2_scaled ~ fhr*age + sex + weekend + (1|fid/subject_id), data = merged)
+summary(mod1)
+```
+
+###3.2.1 Table Generation
+```{r}
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+library(dplyr)
+library(broom.mixed)
+library(flextable)
+library(officer)
+
+mod1 <- lmer(SRI2_scaled ~ fhr2*age + sex + weekend + (1|fid/subject_id), data = merged)
+
+
+
+apa_format <- function(model){
+  broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE) %>%
+    mutate(
+      Predictor = recode(term,
+        "(Intercept)"     = "Intercept",
+        "fhr2.L"          = "FHR",
+        "age"             = "Age",
+        "fhr2.L:age"      = "FHR × Age",
+        "groupMDD Risk"            = "MDD",
+        "groupBD Risk"             = "BD",
+        "groupMDD Risk:age"        = "Age × MDD",
+        "groupBD Risk:age"         = "Age × BD",
+        "sexFemale"       = "Sex (Female)",
+        "weekendWeekend"  = "Weekend"
+      ),
+      stars = dplyr::case_when(
+        p.value < .001 ~ "***",
+        p.value < .01  ~ "**",
+        p.value < .05  ~ "*",
+        TRUE           ~ ""
+      ),
+      `β [95% CI]` = sprintf("%.2f%s [%.2f, %.2f]", estimate, stars, conf.low, conf.high)
+    ) %>%
+    select(Predictor, `β [95% CI]`)
+}
+
+m1 <- apa_format(mod1)
+
+order_terms <- c(
+  "Intercept",
+  "FHR",
+  "Age",
+  "FHR × Age",
+  "MDD",
+  "BD",
+  "Age × MDD",
+  "Age × BD",
+  "Sex (Female)",
+  "Weekend"
+)
+
+m1 <- m1 %>%
+  mutate(Predictor = factor(Predictor, levels = order_terms)) %>%
+  arrange(Predictor)
+
+ft <- flextable(m1) %>%
+  set_header_labels(
+    Predictor = "Predictor",
+    `β [95% CI]` = "β [95% CI]"
+  ) %>%
+  add_header_row(
+    values = c("", "Model 1"),
+    colwidths = c(1, 1)
+  ) %>%
+  merge_h(part = "header") %>%
+  autofit() %>%
+  align(j = 2, align = "center") %>%
+  align(j = 1, align = "left") %>%
+  bold(part = "header") %>%
+  add_footer_lines(values = c(
+    "Note. Values are β with 95% confidence intervals in brackets.",
+    "* p < .05. ** p < .01. *** p < .001."
+  ))
+
+ft
+  setwd("C:/Users/zacha/OneDrive/Documents/Code/Data/trajectoryproject/outputs") 
+save_as_docx(
+  "Linear Mixed Model Predicting SRI (Model 3)" = ft,
+  path = "SRI_Model3_APA_LMER_Table.docx"
+)
+```
